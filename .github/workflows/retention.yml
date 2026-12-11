@@ -1,0 +1,508 @@
+# Source reviewed in weekmee/DocAnonymize: scripts/ci/retention.py + tests/retention-test.py
+# Keeps two useful complete releases; protects live sites and pinned recipes.
+# No source, branch, tag, local-folder or site-write operation exists in this job.
+name: Retain two useful installer versions
+on:
+  schedule:
+    - cron: '43 3 * * *'
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Apply the verified plan (false = preview only)
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ['.github/workflows/retention.yml']
+permissions:
+  contents: read
+concurrency:
+  group: installer-retention
+  cancel-in-progress: false
+jobs:
+  retention:
+    if: github.ref == 'refs/heads/main' && github.repository == 'weekmee/DocAnonymize-releases'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      # Add exact tags here while an older recipe must be kept. Empty = no extra pin.
+      PROTECTED_TAGS_JSON: '[]'
+    steps:
+      - name: Prepare reviewed maintenance code and run safety tests
+        shell: bash
+        run: |
+          mkdir -p scripts/ci tests
+          cat > scripts/ci/retention.py <<'PYFILE'
+          """Conservative installer retention. Never mutates Git refs, source files or sites.
+          
+          The same reviewed file runs independently in each repository with its own token.
+          Only two DELETE routes exist: a DEV artifact ID, or a distribution release ID.
+          Every deletion is replanned against fresh inventory and fresh site catalogues.
+          """
+          import argparse
+          from datetime import datetime, timezone, timedelta
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import urllib.error
+          import urllib.request
+          
+          SOURCE = "weekmee/DocAnonymize"
+          REPOS = {"PREPROD": "weekmee/DocAnonymize-preprod-releases",
+                   "PROD": "weekmee/DocAnonymize-releases"}
+          CATALOGUES = {"PREPROD": "https://dev.docanonymize.fr/wp-json/docanonymize/v1/releases/beta",
+                        "PROD": "https://docanonymize.fr/wp-json/docanonymize/v1/releases/stable"}
+          DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
+          ARTIFACT = re.compile(r"unsigned-(DEV|ALPHA)-(mac|win)-([a-f0-9]{40})")
+          
+          
+          def require(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
+          
+          
+          def timestamp(value):
+              return datetime.fromisoformat(value.replace("Z", "+00:00"))
+          
+          
+          def version(tag, mode):
+              suffix = r"-(?:preprod|beta)\.([1-9][0-9]*)" if mode == "PREPROD" else ""
+              m = re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)" + suffix, tag)
+              if not m:
+                  return None
+              # beta < preprod for the same base version.
+              return tuple(map(int, m.groups()[:3])) + ((1 if "-preprod." in tag else 0, int(m[4])) if mode == "PREPROD" else ())
+          
+          
+          def installer_pair(release, mode):
+              tag = release.get("tag_name", "")
+              if (version(tag, mode) is None or release.get("draft") is not False
+                      or release.get("prerelease") is not (mode == "PREPROD")):
+                  return None
+              if mode == "PROD" and (release.get("immutable") is not True
+                                      or not re.search(r"Approbation PROD [1-9][0-9]*\.", release.get("body") or "")):
+                  return None
+              allowed_extra = {"release-manifest.json", "SHA256SUMS.txt", "BUILD-SHA256SUMS.txt", "build-source-manifest.json"}
+              expected = {p: f"DocAnonymize-{tag[1:]}-{ending}" for p, ending in
+                          (("mac", "mac-arm64.dmg"), ("windows", "win-x64.exe"))}
+              assets = release.get("assets", [])
+              if any(a["name"] not in set(expected.values()) | allowed_extra for a in assets):
+                  return None  # Unknown files may be irreplaceable evidence.
+              pair = {}
+              for platform, name in expected.items():
+                  found = [a for a in assets if a["name"] == name]
+                  if len(found) != 1:
+                      return None
+                  a = found[0]
+                  if (a.get("state") != "uploaded" or a.get("size", 0) <= 0
+                          or not DIGEST.fullmatch(a.get("digest") or "")
+                          or a.get("browser_download_url") != f"https://github.com/{REPOS[mode]}/releases/download/{tag}/{name}"):
+                      return None
+                  pair[platform] = a
+              return pair
+          
+          
+          def live_releases(catalogues, releases, mode):
+              """Both sites must respond; mismatched versions, hashes or URLs stop deletion."""
+              protected = set()
+              for env, catalogue in catalogues.items():
+                  require(env in CATALOGUES and isinstance(catalogue, dict), "Invalid catalogue")
+                  tag = "v" + catalogue.get("version", "")
+                  require(version(tag, env) is not None, "Unexpected live version")
+                  files = catalogue.get("files", {})
+                  require(set(files) == {"mac", "windows"}, "Incomplete live catalogue")
+                  for platform, f in files.items():
+                      ending = "mac-arm64.dmg" if platform == "mac" else "win-x64.exe"
+                      expected = f"https://github.com/{REPOS[env]}/releases/download/{tag}/DocAnonymize-{tag[1:]}-{ending}"
+                      require(f.get("url") == expected and isinstance(f.get("size"), int)
+                              and f["size"] > 0 and re.fullmatch(r"[a-f0-9]{64}", f.get("sha256", "")), "Unexpected live installer")
+                  if env == mode:
+                      found = [r for r in releases if r["tag_name"] == tag]
+                      require(len(found) == 1, "Live release missing or ambiguous")
+                      pair = installer_pair(found[0], mode)
+                      require(pair is not None, "Live release is not a complete managed version")
+                      for platform, a in pair.items():
+                          require(a["size"] == files[platform]["size"] and a["digest"] == "sha256:" + files[platform]["sha256"], "Live release hash/size mismatch")
+                      protected.add(found[0]["id"])
+              require(set(catalogues) == set(CATALOGUES), "Both sites must be checked")
+              return protected
+          
+          
+          def release_plan(releases, catalogues, mode, pins, now):
+              eligible = [r for r in releases if installer_pair(r, mode)]
+              eligible.sort(key=lambda r: version(r["tag_name"], mode), reverse=True)
+              protected = live_releases(catalogues, releases, mode)
+              protected.update(r["id"] for r in eligible[:2])
+              protected.update(r["id"] for r in releases if r["tag_name"] in pins)
+              # During rollback protect the active version's predecessor as well.
+              live = next(r for r in releases if r["id"] in live_releases(catalogues, releases, mode))
+              older = [r for r in eligible if version(r["tag_name"], mode) < version(live["tag_name"], mode)]
+              if older:
+                  protected.add(older[0]["id"])
+              removed = [r for r in eligible if r["id"] not in protected
+                         and timestamp(r["published_at"]) < now - timedelta(days=7)]
+              return {"delete": [{"id": r["id"], "tag": r["tag_name"]} for r in removed],
+                      "keep": [r["tag_name"] for r in releases if r["id"] not in {x["id"] for x in removed}],
+                      "protected": sorted(protected)}
+          
+          
+          def artifact_plan(artifacts, runs, jobs, pins, now):
+              """Count complete successful builds, never receipts or signed candidates."""
+              groups = {}
+              for a in artifacts:
+                  m = ARTIFACT.fullmatch(a.get("name", ""))
+                  if not m or a.get("expired") or a.get("size_in_bytes", 0) <= 0:
+                      continue
+                  run_id = a.get("workflow_run", {}).get("id")
+                  r = runs.get(run_id)
+                  if (not r or r.get("path") != ".github/workflows/dev-alpha.yml"
+                          or r.get("event") != "workflow_dispatch" or r.get("status") != "completed"
+                          or r.get("conclusion") != "success" or r.get("run_attempt") != 1
+                          or r.get("head_sha") != m[3] or "llm" in r.get("head_branch", "").lower()
+                          or r.get("head_repository", {}).get("full_name") != SOURCE
+                          or r.get("actor", {}).get("login") != "vincentreestart"):
+                      continue
+                  groups.setdefault((m[1], run_id), []).append(a)
+              complete = {"DEV": [], "ALPHA": []}
+              for (env, run_id), items in groups.items():
+                  expected = set()
+                  for j in jobs.get(run_id, []):
+                      match = re.fullmatch(r"build \((mac|win)\)", j.get("name", ""))
+                      if match and j.get("conclusion") == "success":
+                          expected.add(match[1])
+                  actual = [ARTIFACT.fullmatch(a["name"])[2] for a in items]
+                  if expected and len(actual) == len(set(actual)) and set(actual) == expected:
+                      complete[env].append((runs[run_id], items))
+              delete = []
+              for builds in complete.values():
+                  builds.sort(key=lambda pair: pair[0]["created_at"], reverse=True)
+                  recent_shas = []
+                  for run, _ in builds:
+                      if run["head_sha"] not in recent_shas:
+                          recent_shas.append(run["head_sha"])
+                  for run, items in builds:
+                      if run["id"] in pins:
+                          continue
+                      expired = timestamp(run["created_at"]) < now - timedelta(days=7)
+                      obsolete = run["head_sha"] not in recent_shas[:2]
+                      if expired or (obsolete and timestamp(run["created_at"]) < now - timedelta(hours=24)):
+                          delete.extend({"id": a["id"], "name": a["name"], "run": run["id"]} for a in items)
+              return {"delete": delete, "keep_count": len(artifacts) - len(delete)}
+          
+          
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          
+          
+          class Client:
+              def __init__(self, repo, token):
+                  self.repo, self.token = repo, token
+                  self.opener = urllib.request.build_opener(NoRedirect)
+          
+              def api(self, path, method="GET"):
+                  if method != "GET":
+                      require(bool(self.token), "Deletion requires scoped authentication")
+                      allowed = r"/actions/artifacts/[1-9][0-9]*" if self.repo == SOURCE else r"/releases/[1-9][0-9]*"
+                      require(method == "DELETE" and re.fullmatch(allowed, path), "Forbidden mutation route")
+                  url = f"https://api.github.com/repos/{self.repo}{path}"
+                  headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+                             "User-Agent": "DocAnonymize-retention"}
+                  if self.token:
+                      headers["Authorization"] = "Bearer " + self.token
+                  request = urllib.request.Request(url, method=method, headers=headers)
+                  with self.opener.open(request, timeout=60) as response:
+                      if method == "DELETE":
+                          require(response.status == 204, "Deletion not acknowledged")
+                          return None
+                      return json.load(response)
+          
+              def pages(self, path, key=None):
+                  items = []
+                  for page in range(1, 101):
+                      data = self.api(path + ("&" if "?" in path else "?") + f"per_page=100&page={page}")
+                      rows = data[key] if key else data
+                      require(isinstance(rows, list), "Unexpected pagination")
+                      items.extend(rows)
+                      if len(rows) < 100:
+                          return items
+                  raise RuntimeError("Inventory too large; no deletion")
+          
+              def catalogue(self, env):
+                  request = urllib.request.Request(CATALOGUES[env], headers={"Cache-Control": "no-cache", "User-Agent": "DocAnonymize-retention"})
+                  with self.opener.open(request, timeout=30) as r:
+                      data = r.read(65537)
+                  require(len(data) <= 65536, "Catalogue too large")
+                  return json.loads(data)
+          
+              def head(self, url, size):
+                  # Public, unauthenticated download request; never forward a GitHub token.
+                  with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=60) as r:
+                      require(r.status == 200 and int(r.headers.get("Content-Length", 0)) == size, "Retained installer unavailable")
+          
+          
+          def snapshot(client, mode, config, now):
+              if mode == "DEV":
+                  artifacts = client.pages("/actions/artifacts", "artifacts")
+                  run_ids = {a["workflow_run"]["id"] for a in artifacts if ARTIFACT.fullmatch(a.get("name", ""))}
+                  runs = {i: client.api(f"/actions/runs/{i}") for i in run_ids}
+                  jobs = {i: client.pages(f"/actions/runs/{i}/jobs?filter=latest", "jobs") for i in run_ids}
+                  return artifact_plan(artifacts, runs, jobs, config["protected_dev_runs"], now)
+              # Do not clean while a publication workflow in this repository is in progress.
+              runs = client.pages("/actions/runs", "workflow_runs")
+              busy = [r for r in runs if r["status"] != "completed" and r.get("path") != ".github/workflows/retention.yml"]
+              require(not busy, "Another workflow is active; postponing cleanup")
+              releases = client.pages("/releases")
+              catalogues = {env: client.catalogue(env) for env in CATALOGUES}
+              plan = release_plan(releases, catalogues, mode, config["protected_tags"][mode], now)
+              # Verify both binaries of every counted successor before allowing deletion.
+              retained = [r for r in releases if r["id"] in plan["protected"]]
+              for r in retained:
+                  for a in (installer_pair(r, mode) or {}).values():
+                      client.head(a["browser_download_url"], a["size"])
+              return plan
+          
+          
+          def execute(client, mode, config, apply, report):
+              now = datetime.now(timezone.utc)
+              initial = snapshot(client, mode, config, now)
+              report.update({"mode": mode, "apply": apply, "plan": initial, "deleted": []})
+              if not apply:
+                  return
+              batches = {}
+              for item in initial["delete"]:
+                  batches.setdefault(item["run"] if mode == "DEV" else item["id"], []).append(item)
+              for batch in batches.values():
+                  fresh = snapshot(client, mode, config, datetime.now(timezone.utc))
+                  require(all(item in fresh["delete"] for item in batch), "Inventory or live site changed; stopping")
+                  prefix = "/actions/artifacts/" if mode == "DEV" else "/releases/"
+                  # Revalidate a whole build together: deleting Mac must not make Windows
+                  # appear to be a new incomplete candidate and strand half of the build.
+                  for item in batch:
+                      client.api(prefix + str(item["id"]), "DELETE")
+                      report["deleted"].append(item)
+              report["after"] = snapshot(client, mode, config, datetime.now(timezone.utc))
+          
+          
+          def main():
+              parser = argparse.ArgumentParser()
+              parser.add_argument("--mode", choices=["DEV", "PREPROD", "PROD"], required=True)
+              parser.add_argument("--apply", action="store_true")
+              args = parser.parse_args()
+              repo = SOURCE if args.mode == "DEV" else REPOS[args.mode]
+              require(os.environ.get("GITHUB_REPOSITORY") == repo, "Wrong repository")
+              if args.apply:
+                  require(os.environ.get("GITHUB_REF") == "refs/heads/main"
+                          and os.environ.get("GITHUB_EVENT_NAME") in {"schedule", "push", "workflow_dispatch", "workflow_run"}, "Only trusted main execution may delete")
+              config = json.loads(Path("retention-policy.json").read_text())
+              require(config.get("keep") == 2, "Policy must retain two useful versions")
+              report = {"checked_at": datetime.now(timezone.utc).isoformat(), "repository": repo}
+              try:
+                  execute(Client(repo, os.environ["GH_TOKEN"]), args.mode, config, args.apply, report)
+                  report["status"] = "success"
+              except Exception:
+                  report["status"] = "stopped-without-further-deletion"
+                  raise
+              finally:
+                  text = json.dumps(report, indent=2, ensure_ascii=False)
+                  Path("retention-report.json").write_text(text + "\n")
+                  print(text)
+                  if os.environ.get("GITHUB_STEP_SUMMARY"):
+                      with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                          f.write("## Installer retention\n```json\n" + text + "\n```\n")
+          
+          
+          if __name__ == "__main__":
+              main()
+          PYFILE
+          cat > tests/retention-test.py <<'PYFILE'
+          import copy
+          from datetime import datetime, timezone, timedelta
+          import importlib.util
+          from pathlib import Path
+          import unittest
+          from unittest.mock import patch
+          
+          spec = importlib.util.spec_from_file_location('retention', Path(__file__).parents[1] / 'scripts/ci/retention.py')
+          r = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(r)
+          NOW = datetime(2026, 12, 11, tzinfo=timezone.utc)
+          OLD = '2026-11-01T00:00:00Z'
+          
+          
+          def release(n, mode='PREPROD'):
+              ver = f'1.0.{n}' + ('-preprod.1' if mode == 'PREPROD' else '')
+              tag = 'v' + ver
+              d = dict(id=n+100, tag_name=tag, draft=False, prerelease=mode == 'PREPROD', immutable=True,
+                       body='Approbation PROD 123.', published_at=OLD, assets=[])
+              for i, ending in enumerate(['mac-arm64.dmg', 'win-x64.exe']):
+                  name = f'DocAnonymize-{ver}-{ending}'
+                  d['assets'].append(dict(id=n*10+i, name=name, state='uploaded', size=100,
+                                          digest='sha256:'+'a'*64,
+                                          browser_download_url=f'https://github.com/{r.REPOS[mode]}/releases/download/{tag}/{name}'))
+              return d
+          
+          
+          def catalogue(n, mode):
+              d = release(n, mode)
+              return dict(version=d['tag_name'][1:], files={p:dict(url=a['browser_download_url'], size=a['size'], sha256=a['digest'][7:]) for p,a in zip(['mac','windows'],d['assets'])})
+          
+          
+          def catalogues(n=4, mode='PREPROD'):
+              return {env:catalogue(n if env == mode else 3, env) for env in r.REPOS}
+          
+          
+          def build(i, env='DEV', platforms=('mac','win'), days=2, sha=None):
+              sha = sha or f'{i:040x}'
+              run = dict(id=i, path='.github/workflows/dev-alpha.yml', event='workflow_dispatch', status='completed',
+                         conclusion='success', run_attempt=1, head_sha=sha, head_branch='develop',
+                         head_repository={'full_name':r.SOURCE}, actor={'login':'vincentreestart'},
+                         created_at=(NOW-timedelta(days=days, minutes=10-i)).isoformat())
+              arts = [dict(id=i*10+j, name=f'unsigned-{env}-{p}-{sha}', expired=False, size_in_bytes=100,
+                           workflow_run={'id':i}) for j,p in enumerate(platforms)]
+              jobs = [dict(name=f'build ({p})', conclusion='success') for p in platforms]
+              return run, arts, jobs
+          
+          
+          def plan_builds(builds, pins=()):
+              return r.artifact_plan([a for _,aa,_ in builds for a in aa], {x['id']:x for x,_,_ in builds},
+                                     {x['id']:j for x,_,j in builds}, pins, NOW)
+          
+          
+          class ReleasePolicy(unittest.TestCase):
+              def test_only_old_versions_beyond_two_are_selected(self):
+                  for mode in r.REPOS:
+                      plan = r.release_plan([release(i,mode) for i in range(1,5)], catalogues(4,mode), mode, [], NOW)
+                      self.assertEqual([x['id'] for x in plan['delete']], [102,101])
+              def test_live_rollback_and_its_predecessor_survive(self):
+                  plan = r.release_plan([release(i) for i in range(1,6)], catalogues(2), 'PREPROD', [], NOW)
+                  self.assertEqual([x['id'] for x in plan['delete']], [103])
+              def test_pending_recette_can_be_pinned(self):
+                  plan = r.release_plan([release(i) for i in range(1,5)], catalogues(), 'PREPROD', ['v1.0.1-preprod.1'], NOW)
+                  self.assertNotIn(101, [x['id'] for x in plan['delete']])
+              def test_incomplete_successor_does_not_evict_previous(self):
+                  rows = [release(i) for i in range(1,5)]
+                  rows[-1]['assets'].pop()
+                  plan = r.release_plan(rows, catalogues(3), 'PREPROD', [], NOW)
+                  self.assertEqual([x['id'] for x in plan['delete']], [101])
+                  self.assertIn('v1.0.4-preprod.1',plan['keep'])
+              def test_draft_unknown_and_llm_are_untouched(self):
+                  rows = [release(i) for i in range(1,5)]
+                  for mode in ('draft','llm','unknown'):
+                      extra=release(0)
+                      if mode=='draft': extra['draft']=True
+                      if mode=='llm': extra['tag_name']='v1.0.0-llm.1'
+                      if mode=='unknown': extra['assets'].append({'name':'important-source.zip'})
+                      plan=r.release_plan(rows+[extra],catalogues(),'PREPROD',[],NOW)
+                      self.assertNotIn(100,[x['id'] for x in plan['delete']])
+              def test_prod_requires_approval_marker_and_immutability(self):
+                  for field,val in [('body','Testing only'),('immutable',False),('prerelease',True)]:
+                      d=release(1,'PROD');d[field]=val
+                      self.assertIsNone(r.installer_pair(d,'PROD'))
+              def test_bad_catalogue_fails_closed(self):
+                  for mutation in ('hash','url','size','missing'):
+                      c=catalogues()
+                      if mutation=='hash':c['PREPROD']['files']['mac']['sha256']='b'*64
+                      if mutation=='url':c['PROD']['files']['mac']['url']='https://evil.invalid/file'
+                      if mutation=='size':c['PREPROD']['files']['windows']['size']=101
+                      if mutation=='missing':del c['PROD']
+                      with self.assertRaises(RuntimeError):r.release_plan([release(i) for i in range(1,5)],c,'PREPROD',[],NOW)
+              def test_grace_period(self):
+                  rows=[release(i) for i in range(1,5)];rows[0]['published_at']=NOW.isoformat()
+                  self.assertNotIn(101,[x['id'] for x in r.release_plan(rows,catalogues(),'PREPROD',[],NOW)['delete']])
+              def test_semver_not_lexical_or_creation_time(self):
+                  rows=[release(i) for i in (2,9,10)]
+                  self.assertEqual([x['id'] for x in r.release_plan(rows,catalogues(10),'PREPROD',[],NOW)['delete']],[102])
+          
+          
+          class ArtifactPolicy(unittest.TestCase):
+              def test_two_complete_versions_per_environment(self):
+                  rows=[build(i) for i in range(1,5)] + [build(i,env='ALPHA') for i in range(5,8)]
+                  self.assertEqual({x['run'] for x in plan_builds(rows)['delete']},{1,2,5})
+              def test_failed_or_partial_successor_does_not_evict(self):
+                  rows=[build(i) for i in range(1,4)];rows[-1][1].pop()
+                  self.assertEqual(plan_builds(rows)['delete'],[])
+                  rows=[build(i) for i in range(1,4)];rows[-1][0]['conclusion']='failure'
+                  self.assertEqual(plan_builds(rows)['delete'],[])
+              def test_successful_single_platform_build_counts(self):
+                  rows=[build(i,platforms=('mac',)) for i in range(1,4)]
+                  self.assertEqual({x['run'] for x in plan_builds(rows)['delete']},{1})
+              def test_duplicates_do_not_count_as_distinct_versions(self):
+                  rows=[build(1),build(2),build(3,sha=f'{2:040x}')]
+                  self.assertEqual(plan_builds(rows)['delete'],[])
+              def test_age_ceiling_and_explicit_pins(self):
+                  self.assertEqual(len(plan_builds([build(1,days=8)])['delete']),2)
+                  self.assertEqual(plan_builds([build(1,days=8)],pins=[1])['delete'],[])
+              def test_llm_fork_unknown_and_receipts_untouched(self):
+                  for mutate in ('llm','fork','receipt','candidate'):
+                      row=build(1,days=20)
+                      if mutate=='llm':row[0]['head_branch']='feature/pro-llm-browser-extensions'
+                      if mutate=='fork':row[0]['head_repository']['full_name']='other/fork'
+                      if mutate=='receipt':row[1][0]['name']='qa-receipt-1';row[1][1]['name']='prod-approval-1'
+                      if mutate=='candidate':
+                          for a in row[1]:a['name']=a['name'].replace('unsigned-DEV','candidate-public')
+                      self.assertEqual(plan_builds([row])['delete'],[])
+              def test_in_progress_or_recent_never_evicted(self):
+                  rows=[build(i) for i in range(1,4)];rows[0][0]['status']='in_progress'
+                  self.assertEqual(plan_builds(rows)['delete'],[])
+                  rows=[build(i,days=0) for i in range(1,4)]
+                  self.assertEqual(plan_builds(rows)['delete'],[])
+          
+          
+          class ExecutionSafety(unittest.TestCase):
+              def test_forbidden_mutation_routes(self):
+                  for repo in [r.SOURCE,*r.REPOS.values()]:
+                      c=r.Client(repo,'fake')
+                      for path in ['/git/refs/heads/main','/contents/src/app.js','/actions/runs/123','/releases/assets/123']:
+                          with self.assertRaises(RuntimeError):c.api(path,'DELETE')
+              def test_changed_site_prevents_delete(self):
+                  from unittest.mock import Mock
+                  client=Mock();report={};item={'id':1,'tag':'v1.0.1'}
+                  with patch.object(r,'snapshot',side_effect=[{'delete':[item]},{'delete':[]}]):
+                      with self.assertRaises(RuntimeError):r.execute(client,'PROD',{},True,report)
+                  client.api.assert_not_called()
+              def test_dev_pair_is_deleted_as_one_revalidated_batch(self):
+                  from unittest.mock import Mock, call
+                  c=Mock(); items=[{'id':10,'run':1,'name':'mac'},{'id':11,'run':1,'name':'win'}]
+                  with patch.object(r,'snapshot',side_effect=[{'delete':items},{'delete':items},{'delete':[]}]):
+                      report={};r.execute(c,'DEV',{},True,report)
+                  self.assertEqual(c.api.call_args_list,[call('/actions/artifacts/10','DELETE'),call('/actions/artifacts/11','DELETE')])
+                  self.assertEqual(report['deleted'],items)
+              def test_dry_run_never_deletes(self):
+                  from unittest.mock import Mock
+                  c=Mock()
+                  with patch.object(r,'snapshot',return_value={'delete':[{'id':1}]}):r.execute(c,'PROD',{},False,{})
+                  c.api.assert_not_called()
+              def test_unavailable_site_stops_before_mutation(self):
+                  from unittest.mock import Mock
+                  c=Mock();c.pages.side_effect=[[],[release(i) for i in range(1,5)]];c.catalogue.side_effect=OSError('offline')
+                  with self.assertRaises(OSError):r.execute(c,'PREPROD',{'protected_tags':{'PREPROD':[]}},True,{})
+                  c.api.assert_not_called()
+          
+          
+          if __name__ == '__main__':
+              unittest.main()
+          PYFILE
+          python3 - <<'PYCONFIG'
+          import json, os
+          from pathlib import Path
+          pins = json.loads(os.environ['PROTECTED_TAGS_JSON'])
+          assert isinstance(pins, list) and all(isinstance(t, str) for t in pins)
+          policy = {'keep': 2, 'protected_dev_runs': [], 'protected_tags': {'PREPROD': [], 'PROD': []}}
+          policy['protected_tags']['PROD'] = pins
+          Path('retention-policy.json').write_text(json.dumps(policy))
+          PYCONFIG
+          python3 tests/retention-test.py
+      - name: Check both sites and clean obsolete releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPLY: ${{ github.event_name != 'workflow_dispatch' || inputs.apply }}
+        shell: bash
+        run: |
+          args=()
+          if [ "$APPLY" = true ]; then args+=(--apply); fi
+          python3 scripts/ci/retention.py --mode PROD "${args[@]}"
